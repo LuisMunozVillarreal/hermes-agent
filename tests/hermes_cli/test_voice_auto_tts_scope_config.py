@@ -31,3 +31,8 @@ def test_config_check_command_reports_an_invalid_scope(tmp_path, monkeypatch, ca
     _cmd_config_check(None)
     out = capsys.readouterr().out
     assert "voice.auto_tts_mode must be 'all' or 'voice_only', got 'sometimes'" in out
+
+
+def test_registered_defaults_keep_auto_tts_off_and_legacy_scope():
+    assert DEFAULT_CONFIG["voice"]["auto_tts"] is False
+    assert DEFAULT_CONFIG["voice"]["auto_tts_mode"] == "all"

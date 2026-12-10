@@ -498,6 +498,11 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugin_session import fork_origin
         return fork_origin()
 
+    def session_activity_counts(self, *, session_key: str) -> dict[str, int | None] | None:
+        """Read counts for an authorized messaging route in this plugin's own profile, or None."""
+        from gateway.session_ancillary import plugin_activity_counts
+        return plugin_activity_counts(self._manager.home_path, session_key)
+
     def post_message(self, text: str) -> Any:
         """Post *text* into the session bound to this call; the handle's ``edit(text)`` updates it in
         place. Never raises (``ok=False`` + ``error`` with no conversation): ``plugin_messages.py``."""

@@ -12,7 +12,16 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import time
+
+GEMINI_TTS_CONTEXT_MAX_CHARS = 32000
+GEMINI_TTS_MAX_ATTEMPTS = 10
+GEMINI_TTS_MAX_TIMEOUT_SECONDS = 300.0
+GEMINI_TTS_MAX_RETRY_DELAY_SECONDS = 60.0
+import requests
+from agent.retry_utils import parse_retry_after_seconds
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -560,6 +569,123 @@ def _gemini_error_detail(response: Any) -> str:
     return message or raw_body.decode("utf-8", errors="replace")[:300]
 
 
+def _gemini_retry_settings(gemini_config):
+    """Bound configured attempt, timeout and delay values before provider I/O."""
+    try:
+        max_attempts = int(gemini_config.get("max_attempts", 4))
+    except (TypeError, ValueError, OverflowError):
+        max_attempts = 4
+    max_attempts = min(GEMINI_TTS_MAX_ATTEMPTS, max(1, max_attempts))
+    try:
+        timeout_seconds = float(gemini_config.get("timeout", 60))
+    except (TypeError, ValueError, OverflowError):
+        timeout_seconds = 60.0
+    if not math.isfinite(timeout_seconds):
+        timeout_seconds = 60.0
+    timeout_seconds = min(
+        GEMINI_TTS_MAX_TIMEOUT_SECONDS,
+        max(1.0, timeout_seconds),
+    )
+    try:
+        retry_delay = float(gemini_config.get("retry_delay_seconds", 1.0))
+    except (TypeError, ValueError, OverflowError):
+        retry_delay = 1.0
+    if not math.isfinite(retry_delay):
+        retry_delay = 1.0
+    retry_delay = min(
+        GEMINI_TTS_MAX_RETRY_DELAY_SECONDS,
+        max(0.0, retry_delay),
+    )
+    return max_attempts, timeout_seconds, retry_delay
+
+
+def _request_gemini_audio(endpoint, headers, payload, gemini_config):
+    """Retry bounded HTTP/stream failures, keeping permanent errors terminal."""
+    max_attempts, timeout_seconds, retry_delay = _gemini_retry_settings(gemini_config)
+    retryable_statuses = {408, 429, 500, 502, 503, 504}
+
+    data: Optional[dict[str, Any]] = None
+    for attempt in range(1, max_attempts + 1):
+        response = None
+        try:
+            response = requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=timeout_seconds,
+                stream=True,
+            )
+
+            if response.status_code != 200:
+                # Consume and close the bounded response before deciding
+                # whether the status is transient. Deterministic client errors
+                # fail fast; common timeout, throttling, and server statuses
+                # retry within the same attempt budget as transport errors.
+                raw_body = _read_tts_response_bytes(response, label="Gemini TTS")
+                if (
+                    response.status_code in retryable_statuses
+                    and attempt < max_attempts
+                ):
+                    delay = retry_delay
+                    retry_after = parse_retry_after_seconds(
+                        getattr(response, "headers", {})
+                    )
+                    if retry_after is not None:
+                        # Bound an upstream-controlled delay to one minute.
+                        delay = min(60.0, retry_after)
+                    logger.warning(
+                        "Gemini TTS request attempt %d/%d returned retryable HTTP %d",
+                        attempt,
+                        max_attempts,
+                        response.status_code,
+                    )
+                    if delay:
+                        time.sleep(delay)
+                    continue
+                try:
+                    if raw_body:
+                        err = json.loads(raw_body.decode("utf-8")).get("error", {})
+                    elif (
+                        not _response_has_explicit_stream(response)
+                        and callable(getattr(response, "json", None))
+                    ):
+                        err = response.json().get("error", {})
+                    else:
+                        err = {}
+                    detail = (
+                        err.get("message")
+                        or raw_body.decode("utf-8", errors="replace")[:300]
+                    )
+                except (ValueError, TypeError, AttributeError):
+                    detail = raw_body.decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(
+                    f"Gemini TTS API error (HTTP {response.status_code}): {detail}"
+                )
+
+            # Consume the streamed response inside the retry boundary. With
+            # stream=True, read timeouts happen here rather than in post().
+            data = _read_tts_response_json(response, label="Gemini TTS")
+            break
+        except requests.RequestException as exc:
+            if response is not None:
+                _close_response(response)
+            logger.warning(
+                "Gemini TTS request attempt %d/%d failed (%s)",
+                attempt,
+                max_attempts,
+                type(exc).__name__,
+            )
+            if attempt < max_attempts and retry_delay:
+                time.sleep(retry_delay)
+
+    if data is None:
+        raise RuntimeError(
+            f"Gemini TTS failed after {max_attempts} attempts due to transport errors"
+        )
+
+    return data
+
+
 def _generate_gemini_tts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     """Generate audio via Gemini ``generateContent`` (``responseModalities=["AUDIO"]``). The reply is
     base64 24kHz mono 16-bit PCM, wrapped as WAV and ffmpeg-converted to the requested container."""
@@ -582,13 +708,17 @@ def _generate_gemini_tts(text: str, output_path: str, tts_config: dict[str, Any]
         tts_script = _rewrite_gemini_tts_audio_tags(text, persona_prompt=persona_prompt)
     prompt_text = _compose_gemini_tts_prompt(
         tts_script, gemini_config, persona_prompt=persona_prompt)
-    max_len = origin._resolve_max_text_length("gemini", tts_config)
-    if len(prompt_text) > max_len:
+    # ``tts.gemini.max_text_length`` is the practical spoken-transcript chunk
+    # size used by the public wrapper. Persona/performance direction does not
+    # produce audio duration, so validate the composed request against the
+    # model context separately rather than consuming the transcript budget.
+    if len(prompt_text) > GEMINI_TTS_CONTEXT_MAX_CHARS:
         raise ValueError(
-            "Gemini TTS composed prompt exceeds the provider request limit "
-            f"({len(prompt_text)} > {max_len} chars). Reduce the persona/audio-tag "
-            "prompt or lower tts.gemini.max_text_length so long-form text is "
-            "split with enough prompt headroom.")
+            "Gemini TTS composed prompt exceeds the conservative context limit "
+            f"({len(prompt_text)} > {GEMINI_TTS_CONTEXT_MAX_CHARS} chars). "
+            "Reduce the persona or audio-tag prompt."
+        )
+
     payload: dict[str, Any] = {
         "contents": [{"parts": [{"text": prompt_text}]}],
         "generationConfig": {
@@ -604,11 +734,10 @@ def _generate_gemini_tts(text: str, output_path: str, tts_config: dict[str, Any]
             headers["X-Goog-Api-Client"] = f"hermes-agent/{get_version_info().base_version}"
         except Exception:
             headers["X-Goog-Api-Client"] = "hermes-agent/0.0.0"
-    response = _post_json(f"{base_url}/models/{model}:generateContent", payload, headers)
-    if response.status_code != 200:
-        raise RuntimeError(f"Gemini TTS API error (HTTP {response.status_code}): {_gemini_error_detail(response)}")
+    endpoint = f"{base_url}/models/{model}:generateContent"
+    data = _request_gemini_audio(endpoint, headers, payload, gemini_config)
+
     try:
-        data = _read_tts_response_json(response, label="Gemini TTS")
         parts = data["candidates"][0]["content"]["parts"]
         audio_part = next((p for p in parts if "inlineData" in p or "inline_data" in p), None)
         if audio_part is None:

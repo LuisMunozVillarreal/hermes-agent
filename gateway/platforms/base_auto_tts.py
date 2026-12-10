@@ -1,82 +1,205 @@
-"""Post-handler auto-TTS synthesis for ``BasePlatformAdapter`` (voice reply to a voice note).
+"""Best-effort attachment speech owned independently of the conversation guard."""
 
-Runs after the message handler returned, so the routed profile's secret scope that wrapped the
-turn is gone. Under a multiplexed gateway an unscoped provider read (``GEMINI_BASE_URL``, a plugin
-provider's key in ``is_available``) raises ``UnscopedSecretError`` and the voice reply is lost, so
-synthesis re-enters the scope of the profile that serves ``source`` (#145151).
-"""
+from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-from pathlib import Path
-from typing import Optional
 
 from agent.i18n import t
 from agent.redact_phone_policy import redact_for_chat_egress
-from gateway.platforms.base import _thread_metadata_for_source
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from gateway.config import Platform
+from gateway.platforms.event import MessageEvent, MessageType
+
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
+AUDIO_DEADLINE_SECONDS = 120.0
+NOTICE_TIMEOUT_SECONDS = 5.0
+DEADLINE_NOTICE = "Audio missed its deadline. The full text reply is above."
+FAILURE_NOTICE = "Audio could not be delivered. The full text reply is above."
+
+
+MAX_PENDING_AUDIO = 2
+
+
+def _safe_exc_info(exc):
+    # Keep stack locations without logging arbitrary provider text, secrets or chains.
+    safe = RuntimeError("Auto-TTS error details omitted")
+    return RuntimeError, safe, exc.__traceback__
+
+
+def _existing_tts_paths(tts_data):
+    paths = tts_data.get("file_paths") or [tts_data.get("file_path")]
+    declared = [str(path) for path in paths if path]
+    if len(declared) != len(paths) or not declared or any(not Path(path).is_file() for path in declared):
+        for path in declared:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+        raise RuntimeError("Incomplete auto-TTS output")
+    return declared
 
 
 def _profile_scope(adapter, source) -> contextlib.AbstractAsyncContextManager:
-    """The runner's secret-hydrating scope for ``source``; a no-op without a runner."""
+    """Re-enter the serving profile's secret scope after the text handler returns."""
     resolve = getattr(getattr(adapter, "gateway_runner", None), "_async_profile_scope_for_source", None)
     if not callable(resolve) or source is None:
         return contextlib.nullcontext()
     return resolve(source)
 
 
-def _synthesize(adapter, text: str, output_path: str) -> tuple[list[str], Optional[str]]:
-    """Worker-thread half: run the TTS tool -> ``(existing files, None)`` or ``([], why it failed)``."""
-    from tools.tts_tool import text_to_speech_tool
-    tts_data = json.loads(text_to_speech_tool(text=text, output_path=output_path))
-    if not tts_data.get("success", True):
-        error = tts_data.get("error") or "unknown tool error"
-        logger.warning("[%s] Auto-TTS failed: %s", adapter.name, error)
-        return [], error
-    raw_tts_paths = tts_data.get("file_paths") or [tts_data.get("file_path")]
-    paths = [str(path) for path in raw_tts_paths if path and Path(path).exists()]
-    return paths, None if paths else "the speech engine wrote no audio file"
+class AutoTTSMixin:
+    def background_auto_tts(self, chat_id: str) -> bool:
+        """Whether attachment speech may outlive the text turn (live playback must not)."""
+        return False
+
+    async def _synthesize_auto_tts(self, text_content: str, source=None, *, output_dir: Optional[str] = None) -> tuple[list[str], Optional[str], Optional[str]]:
+        """Synthesize auto-TTS audio -> ``(existing_paths, requested_path, error_notice)``; empty/None on failure
+        (logged, never raised). Path built platform-aware HERE: HERMES_SESSION_PLATFORM is cleared
+        post-handler."""
+        from gateway.platforms.base import build_auto_tts_output_path
+
+        paths: list[str] = []
+        requested_path = None
+        error_notice = None
+        try:
+            from tools.tts_tool import text_to_speech_tool, check_tts_requirements
+            async with _profile_scope(self, source):
+                if output_dir is not None or check_tts_requirements():
+                    import json as _json
+                    speech_text = self.prepare_tts_text(text_content)
+                    if not speech_text:
+                        raise ValueError("Empty text after markdown cleanup")
+                    requested_path = build_auto_tts_output_path(self.platform)
+                    if output_dir is not None:
+                        from gateway.platforms.base_auto_tts_worker import synthesize
+                        requested_path = str(Path(output_dir) / Path(requested_path).name)
+                        tts_data = await synthesize(speech_text, requested_path)
+                    else:
+                        tts_data = _json.loads(await asyncio.to_thread(
+                            text_to_speech_tool, text=speech_text, output_path=requested_path))
+                    if not tts_data.get("success", False):
+                        raise RuntimeError("TTS tool returned success=false")
+                    paths = await asyncio.to_thread(_existing_tts_paths, tts_data)
+                else:
+                    raise RuntimeError("TTS provider requirements are unavailable")
+        except Exception as tts_err:
+            logger.warning("[%s] Auto-TTS failed (%s)", self.name, type(tts_err).__name__,
+                           exc_info=_safe_exc_info(tts_err))
+            error_notice = "Audio could not be fully delivered because TTS failed with the configured provider."
+        if source is not None and output_dir is None:
+            told = self.__dict__.setdefault("_voice_reply_failure_told", set())
+            chat_id = str(source.chat_id)
+            if paths:
+                told.discard(chat_id)
+            elif error_notice and chat_id in told:
+                error_notice = None
+            elif error_notice:
+                told.add(chat_id)
+        return paths, requested_path, error_notice
+
+    def _wants_auto_tts(self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event,
+                        text_content: str, media_files: list) -> bool:
+        """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts;
+        skipped when streaming TTS already delivered audio this turn."""
+        from gateway.platforms.base import _AUDIO_EXTS
+        generation = getattr(interrupt_event, "_hermes_run_generation", None)
+        return bool(
+            self._should_auto_tts_for_chat(event.source.chat_id)
+            and event.message_type == MessageType.VOICE and text_content and not event.voice_reply_consumed
+            and not any(os.path.splitext(p)[1].lower() in _AUDIO_EXTS for p, _ in media_files)
+            and not self._streaming_tts_turn_completed(session_key, generation, event=event))
+
+    async def _play_tts_file(
+        self, event: MessageEvent, text_content: str, tts_path: str, first: bool,
+        metadata: dict[str, Any], record_delivery: Callable) -> bool:
+        """Play one synthesized TTS file. Returns True when the ORIGINAL reply text rode
+        along as a Telegram caption (first file, ≤1024 chars) so the text send is skipped."""
+        caption = None
+        if first and self.platform == Platform.TELEGRAM and text_content and text_content[:1024] == text_content:
+            caption = text_content
+        tts_result = await self.play_tts(
+            chat_id=event.source.chat_id, audio_path=tts_path, caption=caption, metadata=metadata)
+        record_delivery(tts_result)
+        if not getattr(tts_result, "success", False):
+            raise RuntimeError("Auto-TTS delivery returned success=false")
+        return bool(caption)
 
 
-async def _attempt(adapter, text_content: str, output_path_for) -> tuple[list[str], Optional[str], Optional[str]]:
-    """``(paths, requested_path, error)``: audio, or why there is none; ``([], None, None)`` when the
-    reply has nothing speakable (neither a failure nor a recovery)."""
-    requested_path = None
+async def schedule_auto_tts(adapter, event, session_key, text, reply_to, metadata):
+    # No waiting synthesis queue: queued long replies could otherwise consume
+    # unbounded memory/processes while the conversation continues normally.
+    pending = sum(not task.done() and task.get_name().startswith("auto-tts:")
+                  for task in adapter._background_tasks)
+    if pending >= MAX_PENDING_AUDIO:
+        task = asyncio.create_task(
+            _notice(adapter, event, reply_to, metadata,
+                    "Audio skipped because other audio jobs are still pending."),
+            name=f"auto-tts-notice:{session_key}")
+    else:
+        task = asyncio.create_task(
+            _deliver(adapter, event, text, reply_to, metadata), name=f"auto-tts:{session_key}")
+    adapter._background_tasks.add(task)
+    task.add_done_callback(adapter._background_tasks.discard)
+    runner_tasks = getattr(adapter.gateway_runner, "_background_tasks", None)
+    if isinstance(runner_tasks, set):
+        runner_tasks.add(task)
+        task.add_done_callback(runner_tasks.discard)
+
+
+async def cancel_auto_tts(tasks, session_key):
+    owned = [task for task in list(tasks) if not task.done()
+             and task.get_name() in {f"auto-tts:{session_key}", f"auto-tts-notice:{session_key}"}]
+    for task in owned:
+        task.cancel()
+    if owned:
+        await asyncio.gather(*owned, return_exceptions=True)
+    return bool(owned)
+
+
+async def _notice(adapter, event, reply_to, metadata, notice):
+    # One attempt only: retrying an ambiguous transport ACK risks duplicate notices.
     try:
-        from tools.tts_tool import check_tts_requirements
-        if not check_tts_requirements():  # a dropped voice reply is never silent (#151261)
-            logger.warning("[%s] Auto-TTS skipped: TTS provider requirements not met", adapter.name)
-            return [], None, "no text-to-speech provider is available"
-        speech_text = adapter.prepare_tts_text(text_content)
-        if not speech_text:
-            logger.debug("[%s] Auto-TTS skipped: nothing speakable after markdown cleanup", adapter.name)
-            return [], None, None
-        requested_path = output_path_for(adapter.platform)
-        paths, error = await asyncio.to_thread(_synthesize, adapter, speech_text, requested_path)
-        return paths, requested_path, error
-    except Exception as tts_err:  # an auto voice reply never fails the text reply it accompanies
-        logger.warning("[%s] Auto-TTS failed: %s", adapter.name, tts_err, exc_info=True)
-        return [], requested_path, str(tts_err) or type(tts_err).__name__
+        with adapter._media_delivery_scope(event.source):
+            await asyncio.wait_for(adapter.send(
+                event.source.chat_id, notice, reply_to=reply_to, metadata=metadata),
+                NOTICE_TIMEOUT_SECONDS)
+    except Exception as exc:
+        logger.warning("Could not deliver auto-TTS notice (%s)", type(exc).__name__,
+                       exc_info=_safe_exc_info(exc))
 
 
-async def synthesize_auto_tts(adapter, text_content: str, source, output_path_for) -> tuple[list[str], Optional[str]]:
-    """``(existing_paths, requested_path)``; empty/None on failure (logged, never raised, and the chat
-    is told once why its voice reply is missing). ``output_path_for(platform)`` builds the
-    platform-aware temp path (``.ogg`` for Opus platforms)."""
-    paths: list[str] = []
-    requested_path = None
-    try:
-        async with _profile_scope(adapter, source):  # the notice renders + masks in this profile too
-            paths, requested_path, error = await _attempt(adapter, text_content, output_path_for)
-            if paths or error is not None:
-                await report_voice_reply(adapter, source, error)
-    except Exception as scope_err:  # entering the routed scope failed: same contract, never raised
-        logger.warning("[%s] Auto-TTS failed: %s", adapter.name, scope_err, exc_info=True)
-    return paths, requested_path
-
+async def _deliver(adapter, event, text, reply_to, metadata):
+    paths, requested = [], None
+    with adapter._media_delivery_scope(event.source):
+        try:
+            cache = get_hermes_home() / "cache" / "auto_tts"
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="job-", dir=cache) as directory:
+                async with asyncio.timeout(AUDIO_DEADLINE_SECONDS):
+                    paths, requested, _error_notice = await adapter._synthesize_auto_tts(text, output_dir=directory)
+                    if not paths:
+                        raise RuntimeError("Synthesis failed")
+                    for path in paths:
+                        result = await adapter.send_voice(
+                            chat_id=event.source.chat_id, audio_path=path,
+                            reply_to=reply_to, metadata=metadata, notify_failure=False)
+                        if not result.success:
+                            raise RuntimeError("Audio delivery failed")
+        except Exception as exc:
+            logger.warning("Auto-TTS attachment failed (%s)", type(exc).__name__,
+                           exc_info=_safe_exc_info(exc))
+            notice = DEADLINE_NOTICE if isinstance(exc, TimeoutError) else FAILURE_NOTICE
+            await _notice(adapter, event, reply_to, metadata, notice)
+        finally:
+            for path in {requested, *paths} - {None}:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
 
 async def report_voice_reply(adapter, source, error: Optional[str]) -> None:
     """Tell the chat ONCE per failure streak why its voice reply is missing (a rejected key fails
@@ -84,6 +207,7 @@ async def report_voice_reply(adapter, source, error: Optional[str]) -> None:
     A channel diagnostic: ``emit_warning`` honours ``display.suppress_warning_notifications``, the
     send is interim (never closes a stream), the reason is egress-redacted and capped, and a notice
     that did not go out is retried on the next failure. Never raises: the text reply must go out."""
+    from gateway.platforms.base import _thread_metadata_for_source
     if source is None:
         return
     chat_id = str(source.chat_id)

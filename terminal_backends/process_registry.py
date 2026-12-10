@@ -38,6 +38,7 @@ from terminal_backends.process_registry_checkpoint import ProcessCheckpointMixin
 from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
 from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
+from terminal_backends.process_registry_liveness import ProcessLivenessMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
 from terminal_backends.process_registry_results import load_completed_results, output_tail, save_completed_result
 from terminal_backends.process_registry_env_log import (
@@ -264,7 +265,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin,
+class ProcessRegistry(ProcessLivenessMixin, ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin,
                       ProcessLingerMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
@@ -1871,8 +1872,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     def list_sessions(self, task_id: str | None = None, session_key: str | None = None, *, include_retained: bool = False) -> list:
         """Running and recently-finished processes for ``task_id`` and/or ``session_key``;
-        cross-task entries sharing the gateway session (a forgotten preview server
-        blocking session reset) are flagged ``"session_scoped": true``.
+        cross-task entries sharing the gateway session are flagged ``"session_scoped": true``.
 
         When ``task_id`` is given, processes that task spawned (its ``owner_task_id``) are included. When
         ``session_key`` is also given, session-scoped background processes (``background: true``) registered
@@ -1904,6 +1904,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._reconcile_local_exit(s)
             entry = {
                 "session_id": s.id,
+                "session_key": s.session_key,
                 "command": s.command[:200],
                 "cwd": s.cwd,
                 "pid": s.pid,
@@ -1938,24 +1939,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     # ----- Session/Task Queries (for gateway integration) -----
 
-    def _any_running(self, predicate) -> bool:
-        """True if any still-running session satisfies *predicate*, after refreshing
-        detached sessions so a finished-but-unreaped process reads as inactive."""
-        with self._lock:
-            sessions = list(self._running.values())
-        for session in sessions:
-            self._refresh_detached_session(session)
-        with self._lock:
-            return any(not s.exited and predicate(s) for s in self._running.values())
-
-    def has_active_processes(self, task_id: str) -> bool:
-        """Whether any process for ``task_id`` is still running. Ownership is
-        ``owner_task_id`` (the raw spawning id) like the other task-scoped queries:
-        ``task_id`` on a session is the collapsed container key, shared across
-        turns and delegate children, so a container-key match alone would miss a
-        delegate child's own background work (#120546)."""
-        return self._any_running(lambda s: s.owner_task_id == task_id)
-
     def running_owned_by(self, owner_task_id: str) -> list[ProcessSession]:
         """Running processes whose RAW spawning owner is ``owner_task_id``."""
         with self._lock:
@@ -1985,21 +1968,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session.session_key = to_session_key
             session.handoff_note = note
             return session
-
-    def has_active_for_session(self, session_key: str, max_active_age: Optional[float] = None) -> bool:
-        """Active processes for a gateway session key. Processes older than
-        ``max_active_age`` seconds are ignored as stale so a forgotten ``http.server``
-        can't freeze session idle/daily reset forever; ``None`` keeps legacy behaviour
-        (any running process blocks)."""
-        now = time.time()
-        return self._any_running(
-            lambda s: s.session_key == session_key
-            and (max_active_age is None or (now - s.started_at) < max_active_age))
-
-    def has_any_active(self) -> bool:
-        """Whether ANY background process is running — scale-to-zero must not
-        suspend a gateway with live background work or the process is lost."""
-        return self._any_running(lambda s: True)
 
     def snapshot_running_ids(self, task_id: str) -> frozenset[str]:
         """Running IDs owned by ``task_id`` (raw ``owner_task_id``; ``task_id`` is the container key, shared

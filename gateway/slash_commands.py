@@ -547,6 +547,8 @@ class GatewaySlashCommandsMixin(
             {session_key, run_key}, (getattr(session_entry, "session_id", None),
                                      getattr(self._running_agents.get(run_key), "session_id", None)))
         await self._hm_stop_owner_turn(session_key)  # also between turns, before the next claim (N53)
+        from gateway.platforms.base_auto_tts import cancel_auto_tts
+        audio_stopped = await cancel_auto_tts(getattr(self, "_background_tasks", ()), session_key)
 
         async def _stop(key: str, invalidation_reason: str) -> None:
             await self._interrupt_and_clear_session(
@@ -592,13 +594,14 @@ class GatewaySlashCommandsMixin(
         from agent.subagents.background import interrupt_for_session
         interrupted = interrupt_for_session(session_key=session_key, reason="stop_command",
                                             parent_session_id=str(getattr(session_entry, "session_id", "") or ""))
-        if (killed := await stop_chat_processes(processes)) or interrupted or revoked:
+        await self._interrupt_adapter_activity(session_key, source)
+        if (killed := await stop_chat_processes(processes)) or interrupted or revoked or audio_stopped:
             return stopped_reply("gateway.stop.stopped", killed)
         # A platform status indicator can still be stuck —
         # e.g. Slack's persistent assistant.threads.setStatus survives a gateway restart or a turn
         # that died without a final send.
         # Best-effort clear so /stop always dismisses a phantom "is thinking...". See #32295.
-        adapter = getattr(self, "adapters", {}).get(source.platform)
+        adapter = self._delivery_adapter_for(source)
         try:
             if adapter and hasattr(adapter, "_stop_typing_with_metadata"):
                 await adapter._stop_typing_with_metadata(source.chat_id, self._reply_metadata(event))

@@ -81,6 +81,9 @@ tts:
   gemini:
     model: "gemini-2.5-flash-preview-tts"  # or gemini-3.1-flash-tts-preview
     voice: "Kore"               # 30 prebuilt voices: Zephyr, Puck, Kore, Enceladus, Gacrux, etc.
+    max_attempts: 4             # Retry transient failures (range 1-10)
+    timeout: 60                 # Connect/read-inactivity timeout (range 1-300s)
+    retry_delay_seconds: 1.0    # Delay between attempts (range 0-60s)
     audio_tags: false           # Enable hidden Gemini 3.1 TTS audio-tag insertion
     persona_prompt_file: ""      # Optional Markdown/text file with Gemini voice direction
   xai:
@@ -129,7 +132,7 @@ MiniMax TTS selects its region, endpoint, and credential together:
 
 Gemini TTS can follow natural-language performance direction. Set `tts.gemini.persona_prompt_file` to a local Markdown or text file that describes the voice persona. The file can include Gemini-style sections such as `AUDIO PROFILE`, `SCENE`, `DIRECTOR'S NOTES`, `SAMPLE CONTEXT`, and `TRANSCRIPT`.
 
-If the file contains `{transcript}` or `{{ transcript }}`, Hermes replaces that placeholder with the live TTS text. Otherwise, Hermes appends a labeled `TRANSCRIPT` section automatically. The persona prompt stays local and is not shown in the chat reply.
+If the file contains `{transcript}` or `{{ transcript }}`, Hermes replaces that placeholder with the live TTS text. Otherwise, Hermes appends a labeled `TRANSCRIPT` section automatically. The persona prompt is not shown in the chat reply, but its contents are sent to Gemini as synthesis direction. If `audio_tags` is enabled, the prompt can also be sent to the configured `auxiliary.tts_audio_tags` model during the hidden rewrite pass. Do not include secrets or context you would not send to those providers.
 
 ```yaml
 tts:
@@ -173,7 +176,7 @@ Each provider has a documented per-request input-character cap. Hermes splits lo
 | xAI | 15000 |
 | MiniMax | 10000 |
 | Mistral | 4000 |
-| Google Gemini | 32000 |
+| Google Gemini | 2000 (practical sync-generation cap; 32k-token context) |
 | ElevenLabs | Model-aware (see below) |
 | NeuTTS | 2000 |
 | KittenTTS | 2000 |
@@ -289,6 +292,34 @@ tts:
 ```
 
 **Advanced knobs** (`tts.piper.length_scale` / `noise_scale` / `noise_w_scale` / `volume` / `normalize_audio`, `use_cuda`) correspond 1:1 to Piper's `SynthesisConfig`. They're ignored on older `piper-tts` versions.
+
+### Discord attachment replies
+
+When automatic speech is enabled for a voice-message reply in Discord, Hermes
+sends the complete text first. It then generates audio in a separate worker and
+uploads it as a reply to that text, in the same thread. You can send another
+message while the audio is pending. `/agents` lists pending audio separately
+from active agent turns.
+
+Each Discord adapter allows at most two pending audio jobs across its chats.
+There is no waiting synthesis queue. When both slots are occupied, Hermes keeps
+the text reply and attempts one audio-skipped notice. Audio jobs run concurrently,
+so a later reply's audio can arrive before an earlier reply's audio. Files within
+one reply keep their synthesis order.
+
+Synthesis and upload share a 120-second deadline. A failure or deadline expiry
+keeps the text and attempts one notice anchored to it. The notice has its own
+five-second timeout and is not retried. If some audio files already uploaded,
+Hermes does not retract them. `/stop` cancels pending audio for that conversation,
+even after the text turn finished; session cancellation and gateway shutdown also
+cancel owned jobs and clean their temporary files. Cancellation cannot retract an
+upload Discord already accepted.
+
+This applies to attachment replies, not live Discord voice-channel playback.
+Live playback keeps its audio-before-text ordering. Other platforms and the
+runner's separate global voice-reply path keep their existing behavior. No new
+configuration is required, and the existing automatic-speech enablement rules
+are unchanged.
 
 ### Warm-up and unload via speech toggles (local engines)
 
