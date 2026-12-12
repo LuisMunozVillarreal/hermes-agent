@@ -1046,10 +1046,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "privacy": {
         "redact_pii": False,  # hash user IDs and strip phone numbers from LLM context
     },
-    # Text-to-speech. Each provider accepts an optional `max_text_length:` override for the
-    # per-request input-character cap; omit to use the provider's documented limit (OpenAI 4096, xAI
-    # 15000, MiniMax 10000, ElevenLabs 5k-40k model-aware, Gemini practical sync cap 2000, Edge 5000, Mistral 4000,
-    # NeuTTS/KittenTTS 2000).
+    # Optional per-request max_text_length defaults: OpenAI 4096, xAI 15000, MiniMax 10000, ElevenLabs 5k-40k by model,
+    # Gemini 2000 (practical sync cap), Edge 5000, Mistral 4000, NeuTTS/KittenTTS 2000.
     "tts": {
         # "edge" (free) | "elevenlabs" (premium) | "openai" | "xai" | "minimax" | "mistral" |
         # "gemini" | "deepinfra" | "neutts" (local) | "kittentts" (local) | "piper" (local)
@@ -1091,8 +1089,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "retry_delay_seconds": 1.0,  # Clamped to 0-60 seconds.
             # Gemini 3.1: aux-model rewrite inserts [audio tags] into the TTS script only.
             "audio_tags": False,
-            # Optional local text file with performance direction; may include a `{transcript}`
-            # placeholder, else the live transcript is appended.
+            # Optional direction file: replace `{transcript}` if present, otherwise append the live transcript.
             "persona_prompt_file": "",
         },
         "xai": {
