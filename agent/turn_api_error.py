@@ -81,6 +81,10 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    from agent.media_input import active_voice_notes
+    if (notes := active_voice_notes(agent)) and notes.recover_rejection(api_error):
+        return _verdict("continue")
+
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,

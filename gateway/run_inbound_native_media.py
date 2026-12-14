@@ -4,7 +4,7 @@ When the session's model takes audio/video natively (``agent.media_input.decide_
 the clips are buffered per session key next to the native image paths and turned into wire parts at
 ``run_conversation`` (``agent.media_input.build_native_media_parts``, on the agent worker thread since it
 runs ffmpeg). Otherwise, and for every clip that cannot be prepared, the existing path note stays.
-Voice notes never come here: they keep going through STT.
+Voice notes use STT unless the operator opts in and the session route confirms audio input.
 """
 
 from __future__ import annotations
@@ -44,7 +44,75 @@ def _settle_video_kind(audio_file_paths: list[str], video_paths: list[str]) -> t
     return [*audio_file_paths, *audio_only], [p for p in video_paths if p not in audio_only]
 
 
+def voice_notes_enabled(cfg: dict) -> bool:
+    return (cfg.get("agent") or {}).get("native_voice_notes") is True
+
+
+def _may_prepare_voice(runner, source, session_key) -> bool:
+    from agent.media_input import decide_media_input_mode
+    from hermes_cli.config import load_config
+
+    try:
+        cfg = load_config()
+        if not voice_notes_enabled(cfg) or (cfg.get("agent") or {}).get("audio_input_mode") == "text":
+            return False
+        # A voice-specific route binds inside the agent loop. Check that actual route at send time.
+        voice_chat = (cfg.get("auxiliary") or {}).get("voice_chat") or {}
+        if voice_chat.get("model") or voice_chat.get("base_url") or voice_chat.get("provider") not in (None, "", "main", "auto"):
+            return True
+        model, route = runner._resolve_session_agent_runtime(source=source, session_key=session_key,
+                                                            user_config=cfg, record_notice=False)
+        provider = route.get("provider")
+        return bool(provider and model and decide_media_input_mode(
+            "audio", provider, model, cfg, requested_provider=route.get("requested_provider") or "",
+            api_mode=route.get("api_mode") or "", require_confirmed=True) == "native")
+    except Exception:
+        logger.debug("Voice route is unconfirmed; using STT", exc_info=True)
+        return False
+
+
+def defer_voice_note_stt(runner, event) -> bool:
+    """An opted-in queued note is routed by its own turn, not the turn draining it."""
+    from gateway.platforms.event import MessageType
+    from hermes_cli.config import load_config
+
+    if event.message_type != MessageType.VOICE:
+        return False
+    try:
+        with runner._profile_scope_for_source(event.source):
+            return voice_notes_enabled(load_config())
+    except Exception:
+        logger.debug("Cannot resolve pending voice configuration; using STT", exc_info=True)
+        return False
+
+
+async def route_inbound_voice(runner, event, source, session_key, text, paths):
+    from agent.media_input import VoiceNoteInput, prepare_audio
+    from gateway.platforms.event import MessageType
+    from gateway.run_inbound_transcription import _dedupe_audio_paths
+
+    if event.message_type == MessageType.VOICE and await asyncio.to_thread(
+            _may_prepare_voice, runner, source, session_key):
+        paths = await asyncio.to_thread(_dedupe_audio_paths, paths)
+        try:
+            prepared = await asyncio.to_thread(lambda: [prepare_audio(p) for p in paths])
+        except Exception:
+            logger.debug("Voice note preparation failed; using STT", exc_info=True)
+        else:
+            marker = "\n".join(f"[User sent audio: {runner._agent_audio_path(p)}]" for p in paths)
+            loop = asyncio.get_running_loop()
+
+            def transcribe():
+                coro = runner._enrich_inbound_voice(event, source, "", paths)
+                return asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+            runner._session_state(session_key).persistent.native_media["voice"] = VoiceNoteInput(marker, prepared, transcribe)
+            return runner._prepend_media_prefix(marker, text)
+    return await runner._enrich_inbound_voice(event, source, text, paths)
+
+
 class GatewayInboundNativeMediaMixin:
+
     def _decide_media_input_modes(self, *, source=None, session_key: Optional[str] = None) -> tuple[str, str]:
         """``(audio_mode, video_mode)``, each ``"native"`` or ``"text"``, for the session's turn model."""
         try:
@@ -74,8 +142,8 @@ class GatewayInboundNativeMediaMixin:
         native_audio = list(audio_file_paths) if audio_mode == "native" else []
         native_video = list(video_paths) if video_mode == "native" else []
         if native_audio or native_video:
-            self._session_state(session_key).persistent.native_media = {  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                "audio": native_audio, "video": native_video, "video_audio": audio_mode == "native"}
+            self._session_state(session_key).persistent.native_media.update({  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                "audio": native_audio, "video": native_video, "video_audio": audio_mode == "native"})
             logger.info("Media routing: native. %d audio file(s), %d video(s) will be attached inline.",
                         len(native_audio), len(native_video))
         return ([] if native_audio else audio_file_paths), ([] if native_video else video_paths)

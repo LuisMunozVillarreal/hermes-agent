@@ -17,7 +17,7 @@ Wire shape, verified live against each route that serves GPT-6.3 Astra:
 :func:`decide_media_input_mode` picks ``native`` or ``text`` per kind, like images: ``agent.audio_input_mode``
 / ``agent.video_input_mode`` (``auto`` | ``native`` | ``text``) and, in ``auto``, the model's catalog
 (config ``supports_audio`` override → models.dev → Nous Portal catalog). ``text`` keeps each surface's
-existing behaviour (a path note the agent can hand to a tool; voice notes still go through STT).
+existing behaviour (a path note the agent can hand to a tool; voice notes use the configured STT path).
 
 Limits come from OpenAI's audio guide: 20 minutes per recording and 50 MiB per inline data URL.
 """
@@ -25,14 +25,16 @@ Limits come from OpenAI's audio guide: 20 minutes per recording and 50 MiB per i
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
 import re
 import subprocess
 import tempfile
-import contextlib
 from collections import OrderedDict
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -146,7 +148,7 @@ def lookup_supports_audio(provider: str, model: str, cfg: Optional[dict[str, Any
 
 def decide_media_input_mode(
     kind: str, provider: str, model: str, cfg: Optional[dict[str, Any]], *,
-    requested_provider: str = "", api_mode: str = "",
+    requested_provider: str = "", api_mode: str = "", require_confirmed: bool = False,
 ) -> str:
     """``"native"`` or ``"text"`` for an ``audio`` or ``video`` attachment this turn.
 
@@ -158,7 +160,7 @@ def decide_media_input_mode(
     configured = _coerce_mode(agent_cfg.get(f"{kind}_input_mode") if isinstance(agent_cfg, dict) else None)
     if api_mode == "codex_app_server" or (kind == "audio" and (api_mode or "") not in _AUDIO_API_MODES):
         return "text"
-    if configured != "auto":
+    if configured != "auto" and not (require_confirmed and configured == "native"):
         return configured
     if kind == "video":
         # Frames go to the model itself whenever it sees; an auxiliary.vision backend is
@@ -171,6 +173,109 @@ def decide_media_input_mode(
         verdict = lookup_supports_audio(provider, model, cfg, requested_provider=requested_provider)
         return "native" if verdict is True else "text"
     return "text"
+
+
+@dataclass
+class VoiceNoteInput:
+    """Request-only parts for a gateway turn. Its history carries the audio path, never the bytes."""
+
+    marker: str
+    clips: list[PreparedMedia]
+    transcribe: Callable[[], str]
+    fallback_text: str | None = None
+    sent_audio: bool = False
+
+    def text(self) -> str:
+        if self.fallback_text is None:
+            self.fallback_text = self.transcribe()
+        return self.fallback_text
+
+    def for_request(self, agent, messages: list) -> list:
+        from hermes_cli.config import load_config
+
+        self.sent_audio = False
+        for i in range(len(messages) - 1, -1, -1):
+            row = messages[i]
+            if row.get("role") != "user":
+                continue
+            content = row.get("content")
+            parts: list[dict[str, Any]] = [{"type": "text", "text": content}] if isinstance(content, str) else list(content or ())
+            for j, part in enumerate(parts):
+                if not isinstance(part, dict) or self.marker not in (part.get("text") or ""):
+                    continue
+                try:
+                    cfg = load_config()
+                    native = (cfg.get("agent") or {}).get("native_voice_notes") is True and decide_media_input_mode(
+                        "audio", agent.provider, agent.model, cfg, requested_provider=agent.requested_provider or "",
+                        api_mode=agent.api_mode, require_confirmed=True) == "native"
+                except Exception:
+                    logger.debug("Voice route capability unavailable", exc_info=True)
+                    native = False  # Route discovery cannot authorize sending the recording.
+                if native and self.fallback_text is None:
+                    self.sent_audio = True
+                    parts += [p for clip in self.clips for p in clip.parts]
+                else:
+                    parts[j] = {**part, "text": part["text"].replace(self.marker, self.text(), 1)}
+                updated = parts[0]["text"] if isinstance(content, str) and not self.sent_audio else parts
+                return [*messages[:i], {**row, "content": updated}, *messages[i + 1:]]
+            break  # Never attach a recording to an older user row matching the marker.
+        return messages
+
+    def remember_transcript(self, agent, messages: list) -> None:
+        """Keep an STT retry's text in history, including a user row saved at turn start."""
+        if self.fallback_text is None:
+            return
+        from agent.session_persistence import _persist_lock
+        from agent.agent_init_session import agent_interface
+
+        with _persist_lock(agent):
+            for row in reversed(messages):
+                if row.get("role") != "user":
+                    continue
+                content = row.get("content")
+                if not isinstance(content, str) or self.marker not in content:
+                    return
+                row["content"] = content.replace(self.marker, self.fallback_text, 1)
+                for obj, key in [(row, "api_content"), (vars(agent), "_persist_user_message_override")]:
+                    if isinstance(obj.get(key), str):
+                        obj[key] = obj[key].replace(self.marker, self.fallback_text, 1)
+                db = getattr(agent, "_session_db", None)
+                row_id = row.get("_row_id")
+                if db is not None and isinstance(row_id, int):
+                    store = agent_interface(agent)
+                    target = store.messages if store is not None else db
+                    session = row.get("_submit_row_session_id") or agent.session_id
+                    target.set_user_message_content(session, row_id, row["content"], display_metadata={})
+                    if row.get("api_content"):
+                        target.set_message_api_content(session, row_id, row["content"], row["api_content"])
+                return
+
+    def recover_rejection(self, error: Exception) -> bool:
+        if not self.sent_audio or getattr(error, "status_code", None) not in (400, 413, 415, 422):
+            return False
+        detail = str(getattr(error, "body", None) or error).lower()
+        if getattr(error, "status_code", None) not in (413, 415) and "audio" not in detail:
+            return False
+        self.sent_audio = False
+        self.text()  # sticky for this turn; do not resend the refused recording on a later attempt
+        return True
+
+
+_voice_note_input: ContextVar[tuple[Any, VoiceNoteInput | None] | None] = ContextVar("voice_note_input", default=None)
+
+
+@contextlib.contextmanager
+def voice_note_turn(agent, notes: VoiceNoteInput | None):
+    token = _voice_note_input.set((agent, notes))
+    try:
+        yield
+    finally:
+        _voice_note_input.reset(token)
+
+
+def active_voice_notes(agent) -> VoiceNoteInput | None:
+    bound = _voice_note_input.get()
+    return bound[1] if bound and bound[0] is agent else None
 
 
 # ── Classification ─────────────────────────────────────────────────────────

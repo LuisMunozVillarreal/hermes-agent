@@ -115,7 +115,7 @@ def _fire_pre_api_request_hook(
 def build_request_payload(
     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
     system_message: Any, api_call_count: Any, api_request_id: Any, effective_task_id: Any,
-    turn_id: Any,
+    turn_id: Any, voice_notes=None,
 ) -> ApiRequestBuild:
     """The provider payload through the LLM request middleware, with no turn hook fired: the
     turn loop's :func:`build_api_request` and off-turn side requests (``ctx.side_question``,
@@ -140,10 +140,11 @@ def build_request_payload(
     # A model that rejected image content gets text only; history keeps the images.
     strip_images_for_rejecting_model(agent, api_messages)
     observe_request_tools(agent, tools_for_api)
+    wire_messages = voice_notes.for_request(agent, api_messages) if voice_notes else api_messages
     if tools_for_api == agent.tools:
-        api_kwargs = agent._build_api_kwargs(api_messages)
+        api_kwargs = agent._build_api_kwargs(wire_messages)
     else:
-        api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
+        api_kwargs = agent._build_api_kwargs(wire_messages, tools_for_api=tools_for_api)
     # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
     # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
     sanitize_outbound_kwargs(agent, api_kwargs)
@@ -193,11 +194,15 @@ def build_api_request(
     middleware/hooks/debug dumps observe the payload)."""
     from agent.conversation_loop import _moa_client_consumes_prepared_request
 
+    from agent.media_input import active_voice_notes
+    voice_notes = active_voice_notes(agent)
     built = build_request_payload(
-        agent, api_messages=api_messages, _moa_prepared_request=_moa_prepared_request,
+        agent, voice_notes=voice_notes, api_messages=api_messages, _moa_prepared_request=_moa_prepared_request,
         tools_for_api=tools_for_api, system_message=system_message, api_call_count=api_call_count,
         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
     )
+    if voice_notes:
+        voice_notes.remember_transcript(agent, messages)
     # The request about to go out keeps its own prefix warm while its reply generates.
     start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
     api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
