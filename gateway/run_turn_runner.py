@@ -1143,12 +1143,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         same runner never re-attach stale images. Falls back to plain text when nothing is readable."""
         ctx = self._ctx
         from gateway.session_api_turn import api_execution
+        self._voice_notes = None
         api = api_execution.get()
         if api is not None and isinstance(api.get('content'), list):
             return api['content']
         native_imgs = self._runner._consume_pending_native_image_paths(ctx.session_key)
         from gateway.run_inbound_native_media import consume_native_media, native_media_run_content
         if media := consume_native_media(self._runner, ctx.session_key or ""):  # audio files / videos
+            self._voice_notes = media.pop("voice", None)
             return native_media_run_content(self, ctx.message, native_imgs, media)
         if not native_imgs:
             return ctx.message
@@ -1231,8 +1233,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 agent._silence_marker_needs_reply = not silence_allowed(
                     ctx.persist_user_display_kind, ctx.reply_expected)
                 try:
-                    result = agent.run_conversation(api_message, **kwargs)
+                    from agent.media_input import voice_note_turn
+                    with voice_note_turn(agent, getattr(self, "_voice_notes", None)):
+                        result = agent.run_conversation(api_message, **kwargs)
                 finally:
+                    self._voice_notes = None
                     agent._silence_marker_needs_reply = False
             if captured is not None:
                 incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])

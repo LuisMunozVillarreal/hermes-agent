@@ -361,6 +361,9 @@ class PromptCacheWarmer:
         whether it carries cache markers: an OpenAI-spec automatic cache bills a miss at the plain input
         rate (no write surcharge)."""
         agent = self.agent
+        from agent.media_input import active_voice_notes
+        if (notes := active_voice_notes(agent)) and notes.sent_audio:
+            return "the recording is for this voice turn only"
         if getattr(agent, "_skip_prompt_cache_warming", False):
             return "the parent agent keeps this prefix warm"
         api_mode = getattr(agent, "api_mode", None)
