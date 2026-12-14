@@ -545,10 +545,10 @@ class GatewayAgentCacheMixin:
 
     async def _interrupt_adapter_activity(self, session_key: str, source: SessionSource) -> None:
         """Clear transport activity even when no foreground run remains."""
-        adapter = self._delivery_adapter_for(source)
+        adapter = self._delivery_adapter_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         interrupt_session_activity = getattr(type(adapter), "interrupt_session_activity", None)
         if adapter and callable(interrupt_session_activity):
-            metadata = self._thread_metadata_for_source(source)
+            metadata = self._thread_metadata_for_source(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             if _accepts_keyword(interrupt_session_activity, "metadata"):
                 await adapter.interrupt_session_activity(session_key, source.chat_id, metadata=metadata)
             else:

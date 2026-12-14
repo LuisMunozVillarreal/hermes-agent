@@ -40,20 +40,20 @@ class DiscordTypingMixin:
             raise
 
     def _start_typing_refresh(self, event, interrupt_event, metadata):
-        if self._disconnecting or not self._client:
+        if self._disconnecting or not self._client:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             return None
-        task = super()._start_typing_refresh(event, interrupt_event, metadata)
+        task = super()._start_typing_refresh(event, interrupt_event, metadata)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         if task is not None:
             # These are typing owners, not a second worker registry. A new turn
             # replaces only its own session's refresh handle.
-            owners = self._typing_owners.setdefault(event.source.chat_id, {})
-            owners[self._event_session_key(event)] = (task, interrupt_event)
+            owners = self._typing_owners.setdefault(event.source.chat_id, {})  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+            owners[self._event_session_key(event)] = (task, interrupt_event)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         return task
 
     def _typing_active(self, chat_id):
-        if self._disconnecting or not self._client:
+        if self._disconnecting or not self._client:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             return False
-        owners = self._typing_owners.get(chat_id, {})
+        owners = self._typing_owners.get(chat_id, {})  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         active = False
         for key, (refresh, interrupted) in list(owners.items()):
             # Registry queries use the canonical, profile-namespaced session key,
@@ -61,7 +61,7 @@ class DiscordTypingMixin:
             # several profiles). Neither query performs I/O.
             live = not interrupted.is_set() and (
                 (not refresh.done() and not refresh.cancelling())
-                or self.has_background_work(key))
+                or self.has_background_work(key))  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             if live:
                 active = True
             else:
@@ -69,25 +69,25 @@ class DiscordTypingMixin:
         return active
 
     async def interrupt_session_activity(self, session_key: str, chat_id: str, metadata=None) -> None:
-        owner = self._typing_owners.get(chat_id, {}).get(session_key)
+        owner = self._typing_owners.get(chat_id, {}).get(session_key)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         if owner is not None:
             refresh, interrupted = owner
             interrupted.set()
             refresh.cancel()
-        await super().interrupt_session_activity(session_key, chat_id, metadata)
+        await super().interrupt_session_activity(session_key, chat_id, metadata)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
 
     async def cancel_background_tasks(self) -> None:
         # Stop owners before base cleanup: its finally blocks call stop_typing,
         # which must no longer preserve detached workers during shutdown.
-        for owners in self._typing_owners.values():
+        for owners in self._typing_owners.values():  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             for refresh, interrupted in owners.values():
                 interrupted.set()
                 refresh.cancel()
         try:
-            await super().cancel_background_tasks()
+            await super().cancel_background_tasks()  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         finally:
-            self._typing_owners.clear()
-            for chat_id in list(self._typing_tasks):
+            self._typing_owners.clear()  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+            for chat_id in list(self._typing_tasks):  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                 await self.stop_typing(chat_id)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
@@ -95,30 +95,30 @@ class DiscordTypingMixin:
         TYPING_START is unreliable for bots in DMs; 429 sleeps ``retry_after``; CancelledError ends it."""
         from .adapter import discord  # optional dependency, resolved by the facade
 
-        if self._disconnecting or not self._client:
+        if self._disconnecting or not self._client:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             return
-        if chat_id in self._typing_tasks:
+        if chat_id in self._typing_tasks:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             return
 
-        managed = bool(self._typing_owners.get(chat_id))
+        managed = bool(self._typing_owners.get(chat_id))  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
 
         async def _typing_loop() -> None:
             try:
-                while self._client and not self._disconnecting:
+                while self._client and not self._disconnecting:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                     if managed and not self._typing_active(chat_id):
                         return
-                    if chat_id in self._typing_paused:
+                    if chat_id in self._typing_paused:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                         await asyncio.sleep(5)
                         continue
                     try:
                         route = discord.http.Route(
                             "POST", "/channels/{channel_id}/typing", channel_id=chat_id,
                         )
-                        await self._request_typing(self._client.http, route)
+                        await self._request_typing(self._client.http, route)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                     except asyncio.CancelledError:
                         return
                     except Exception as e:
-                        retry_after = self._extract_discord_retry_after(e)
+                        retry_after = self._extract_discord_retry_after(e)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                         if retry_after is not None:
                             logger.warning(
                                 "Typing indicator rate-limited for %s; retrying in %.1fs",
@@ -144,24 +144,24 @@ class DiscordTypingMixin:
             except asyncio.CancelledError:
                 pass
             finally:
-                if self._typing_tasks.get(chat_id) is asyncio.current_task():
-                    self._typing_tasks.pop(chat_id, None)
+                if self._typing_tasks.get(chat_id) is asyncio.current_task():  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                    self._typing_tasks.pop(chat_id, None)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                     if self._typing_active(chat_id):
                         # A successor may finish its foreground turn while this
                         # transport drains, leaving only its worker as an owner.
                         await self.send_typing(chat_id)
                     else:
-                        self._typing_owners.pop(chat_id, None)
-        self._typing_tasks[chat_id] = asyncio.create_task(_typing_loop())
+                        self._typing_owners.pop(chat_id, None)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+        self._typing_tasks[chat_id] = asyncio.create_task(_typing_loop())  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
 
     async def stop_typing(self, chat_id: str) -> None:
         """Stop the persistent typing indicator for a channel."""
         if self._typing_active(chat_id):
             return
-        self._typing_owners.pop(chat_id, None)
+        self._typing_owners.pop(chat_id, None)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         # Keep the task registered until its HTTP cleanup finishes so a concurrent
         # refresh cannot replace it while a global rate-limit gate is recovering.
-        task = self._typing_tasks.get(chat_id)
+        task = self._typing_tasks.get(chat_id)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         if task:
             task.cancel()
             try:
@@ -172,9 +172,9 @@ class DiscordTypingMixin:
                 logger.debug("Discord typing cleanup failed for %s", chat_id, exc_info=True)
             finally:
                 # A task cancelled before its first step never runs its finally.
-                if task.done() and self._typing_tasks.get(chat_id) is task:
-                    self._typing_tasks.pop(chat_id, None)
+                if task.done() and self._typing_tasks.get(chat_id) is task:  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                    self._typing_tasks.pop(chat_id, None)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                     if self._typing_active(chat_id):
                         await self.send_typing(chat_id)
                     else:
-                        self._typing_owners.pop(chat_id, None)
+                        self._typing_owners.pop(chat_id, None)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin

@@ -113,15 +113,15 @@ class DiscordMediaMixin:
 
     def background_auto_tts(self, chat_id: str) -> bool:
         # Keep live VC ordering/barge-in unchanged; only attachments are detached.
-        return not any(str(text_id) == str(chat_id) and self.is_in_voice_channel(gid)
-                       for gid, text_id in self._voice_text_channels.items())
+        return not any(str(text_id) == str(chat_id) and self.is_in_voice_channel(gid)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                       for gid, text_id in self._voice_text_channels.items())  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
 
     async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
         """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment."""
-        for gid, text_ch_id in self._voice_text_channels.items():
-            if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid):
-                logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
-                success = await self.play_in_voice_channel(gid, audio_path)
+        for gid, text_ch_id in self._voice_text_channels.items():  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+            if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid):  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                success = await self.play_in_voice_channel(gid, audio_path)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 

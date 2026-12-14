@@ -71,10 +71,10 @@ class AutoTTSMixin:
             async with _profile_scope(self, source):
                 if output_dir is not None or check_tts_requirements():
                     import json as _json
-                    speech_text = self.prepare_tts_text(text_content)
+                    speech_text = self.prepare_tts_text(text_content)  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
                     if not speech_text:
                         raise ValueError("Empty text after markdown cleanup")
-                    requested_path = build_auto_tts_output_path(self.platform)
+                    requested_path = build_auto_tts_output_path(self.platform)  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
                     if output_dir is not None:
                         from gateway.platforms.base_auto_tts_worker import synthesize
                         requested_path = str(Path(output_dir) / Path(requested_path).name)
@@ -86,10 +86,10 @@ class AutoTTSMixin:
                         raise RuntimeError("TTS tool returned success=false")
                     paths = await asyncio.to_thread(_existing_tts_paths, tts_data)
                 else:
-                    logger.warning("[%s] Auto-TTS skipped: provider requirements unavailable", self.name)
+                    logger.warning("[%s] Auto-TTS skipped: provider requirements unavailable", self.name)  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
                     error_notice = "Audio could not be fully delivered because TTS failed with the configured provider."
         except Exception as tts_err:
-            logger.warning("[%s] Auto-TTS failed (%s)", self.name, type(tts_err).__name__,
+            logger.warning("[%s] Auto-TTS failed (%s)", self.name, type(tts_err).__name__,  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
                            exc_info=_safe_exc_info(tts_err))
             error_notice = "Audio could not be fully delivered because TTS failed with the configured provider."
         if source is not None and output_dir is None:
@@ -110,10 +110,10 @@ class AutoTTSMixin:
         from gateway.platforms.base import _AUDIO_EXTS
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
-            self._should_auto_tts_for_chat(event.source.chat_id)
+            self._should_auto_tts_for_chat(event.source.chat_id)  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
             and event.message_type == MessageType.VOICE and text_content and not event.voice_reply_consumed
             and not any(os.path.splitext(p)[1].lower() in _AUDIO_EXTS for p, _ in media_files)
-            and not self._streaming_tts_turn_completed(session_key, generation, event=event))
+            and not self._streaming_tts_turn_completed(session_key, generation, event=event))  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
 
     async def _play_tts_file(
         self, event: MessageEvent, text_content: str, tts_path: str, first: bool,
@@ -121,9 +121,9 @@ class AutoTTSMixin:
         """Play one synthesized TTS file. Returns True when the ORIGINAL reply text rode
         along as a Telegram caption (first file, ≤1024 chars) so the text send is skipped."""
         caption = None
-        if first and self.platform == Platform.TELEGRAM and text_content and text_content[:1024] == text_content:
+        if first and self.platform == Platform.TELEGRAM and text_content and text_content[:1024] == text_content:  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
             caption = text_content
-        tts_result = await self.play_tts(
+        tts_result = await self.play_tts(  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
             chat_id=event.source.chat_id, audio_path=tts_path, caption=caption, metadata=metadata)
         record_delivery(tts_result)
         if not getattr(tts_result, "success", False):
@@ -197,7 +197,9 @@ async def _deliver(adapter, event, text, reply_to, metadata):
             notice = DEADLINE_NOTICE if isinstance(exc, TimeoutError) else FAILURE_NOTICE
             await _notice(adapter, event, reply_to, metadata, notice)
         finally:
-            for path in {requested, *paths} - {None}:
+            for path in {requested, *paths}:
+                if path is None:
+                    continue
                 with contextlib.suppress(OSError):
                     os.remove(path)
 

@@ -577,7 +577,7 @@ class GatewayStatusCommandsMixin:
         """Resolve Discord row links by exact routing key, even after the owning turn ends."""
         if not session_key or getattr(request_source, "platform", None) != Platform.DISCORD:
             return ""
-        source = self._get_cached_session_source(session_key)
+        source = self._get_cached_session_source(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if source is not None and source.platform == Platform.DISCORD:
             destination = source.thread_id or source.prospective_thread_id or source.chat_id
             if destination:

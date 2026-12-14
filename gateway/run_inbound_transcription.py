@@ -245,7 +245,7 @@ class GatewayInboundTranscriptionMixin:
         return [
             path for i, path in enumerate(getattr(event, "media_urls", None) or [])
             if _event_media_is_stt_input(
-                event, i, transcribe_attachments=getattr(self.config, "stt_transcribe_audio_attachments", False),
+                event, i, transcribe_attachments=getattr(self.config, "stt_transcribe_audio_attachments", False),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             )
         ]
 

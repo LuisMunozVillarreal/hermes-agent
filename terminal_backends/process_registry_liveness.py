@@ -8,12 +8,12 @@ class ProcessLivenessMixin:
     def _any_running(self, predicate) -> bool:
         """True if any still-running session satisfies *predicate*, after refreshing
         detached sessions so a finished-but-unreaped process reads as inactive."""
-        with self._lock:
-            sessions = list(self._running.values())
+        with self._lock:  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
+            sessions = list(self._running.values())  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
         for session in sessions:
-            self._refresh_detached_session(session)
-        with self._lock:
-            return any(not s.exited and predicate(s) for s in self._running.values())
+            self._refresh_detached_session(session)  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
+        with self._lock:  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
+            return any(not s.exited and predicate(s) for s in self._running.values())  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
 
     def has_active_processes(self, task_id: str) -> bool:
         """Whether any process for ``task_id`` is still running. Ownership is
@@ -40,9 +40,9 @@ class ProcessLivenessMixin:
         conversation typing forever. Readers/watchers own exit reconciliation;
         unlike list_sessions this query never probes a host or sandbox.
         """
-        with self._lock:
+        with self._lock:  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
             return any(s.session_key == session_key and s.notify_on_complete and not s.exited
-                       for s in self._running.values())
+                       for s in self._running.values())  # ty: ignore[missing-attribute]  # ProcessRegistry mixin
 
     def has_any_active(self) -> bool:
         """Whether ANY background process is running — scale-to-zero must not

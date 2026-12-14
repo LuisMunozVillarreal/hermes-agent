@@ -19,8 +19,8 @@ class SessionActivityMixin:
 
     async def interrupt_session_activity(self, session_key: str, chat_id: str, metadata=None) -> None:
         """Signal the active session loop to stop and clear typing immediately."""
-        if session_key and session_key in self._active_sessions:
-            self._active_sessions[session_key].set()
-        await self._stop_typing_quietly(chat_id, metadata)
+        if session_key and session_key in self._active_sessions:  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
+            self._active_sessions[session_key].set()  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
+        await self._stop_typing_quietly(chat_id, metadata)  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin
         from gateway.platforms.base_auto_tts import cancel_auto_tts
-        await cancel_auto_tts(self._background_tasks, session_key)
+        await cancel_auto_tts(self._background_tasks, session_key)  # ty: ignore[missing-attribute]  # BasePlatformAdapter mixin

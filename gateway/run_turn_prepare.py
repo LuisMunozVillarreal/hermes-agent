@@ -993,5 +993,5 @@ class GatewayTurnPrepareMixin:
         return self._PreparedTurn(
             history, context_prompt, message_text, persist_user_message, persist_user_timestamp,
             persist_user_display_kind, session_entry.session_id, owner,
-            title_user_message=self._title_text_with_transcripts(event, title_user_message),
+            title_user_message=self._title_text_with_transcripts(event, title_user_message),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         ), _session_env_tokens

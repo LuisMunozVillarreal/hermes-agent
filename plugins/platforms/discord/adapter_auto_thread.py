@@ -75,11 +75,11 @@ class DiscordAutoThreadMixin:
             return thread
         # Never dispatch in the shared parent when its thread routing target failed (#20243).
         try:
-            await message.channel.send(self.warning_text(
+            await message.channel.send(self.warning_text(  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                 notice, generic_notice,
             ))
         except Exception:
-            logger.warning("[%s] Failed to notify user of auto-thread failure", self.name, exc_info=True)
+            logger.warning("[%s] Failed to notify user of auto-thread failure", self.name, exc_info=True)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         return None
 
     async def _auto_create_thread(self, message: Any) -> Any | None:
@@ -90,7 +90,7 @@ class DiscordAutoThreadMixin:
         """
         from .adapter import t
 
-        thread_name = self._derive_auto_thread_name(message.content or "")
+        thread_name = self._derive_auto_thread_name(message.content or "")  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         display_name = getattr(getattr(message, "author", None), "display_name", None) or "unknown user"
         reason = f"Auto-threaded from mention by {display_name}"
         last_direct_error: Exception | None = None
@@ -98,30 +98,30 @@ class DiscordAutoThreadMixin:
         for attempt in range(2):
             try:
                 thread = await message.create_thread(name=thread_name, auto_archive_duration=1440)
-                return self._stamp_auto_thread_name(thread, thread_name)
+                return self._stamp_auto_thread_name(thread, thread_name)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
             except Exception as direct_error:
-                if self._is_discord_rate_limit(direct_error):
-                    raise _AutoThreadRateLimited(self._extract_discord_retry_after(direct_error)) from direct_error
-                logger.debug("[%s] Direct auto-thread creation failed", self.name, exc_info=True)
+                if self._is_discord_rate_limit(direct_error):  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                    raise _AutoThreadRateLimited(self._extract_discord_retry_after(direct_error)) from direct_error  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
+                logger.debug("[%s] Direct auto-thread creation failed", self.name, exc_info=True)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                 last_direct_error = direct_error
                 seed_msg = None
                 try:
                     seed_msg = await message.channel.send(t("platform.discord.thread.seed_message", name=thread_name))
                     thread = await seed_msg.create_thread(name=thread_name, auto_archive_duration=1440, reason=reason)
-                    return self._stamp_auto_thread_name(thread, thread_name)
+                    return self._stamp_auto_thread_name(thread, thread_name)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                 except Exception as fallback_error:
-                    if self._is_discord_rate_limit(fallback_error):
+                    if self._is_discord_rate_limit(fallback_error):  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                         # Capture before cleanup, which can itself wait inside the SDK.
-                        rate_limit = _AutoThreadRateLimited(self._extract_discord_retry_after(fallback_error))
+                        rate_limit = _AutoThreadRateLimited(self._extract_discord_retry_after(fallback_error))  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                         await _delete_failed_seed(seed_msg)
                         raise rate_limit from fallback_error
-                    logger.debug("[%s] Fallback auto-thread creation failed", self.name, exc_info=True)
+                    logger.debug("[%s] Fallback auto-thread creation failed", self.name, exc_info=True)  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
                     last_fallback_error = fallback_error
                     if attempt == 0:
                         await asyncio.sleep(0.75)
                         continue
         logger.warning(
             "[%s] Auto-thread creation failed after retry. Direct error: %s. Fallback error: %s",
-            self.name, last_direct_error, last_fallback_error,
+            self.name, last_direct_error, last_fallback_error,  # ty: ignore[missing-attribute]  # DiscordAdapter mixin
         )
         return None

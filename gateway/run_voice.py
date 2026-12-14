@@ -71,7 +71,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         if not transcripts:
             return original_text
         caption = original_text or ""
-        if caption.strip() == self._EMPTY_TEXT_PLACEHOLDER:
+        if caption.strip() == self._EMPTY_TEXT_PLACEHOLDER:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             caption = ""
         return "\n\n".join([*transcripts, caption]).strip()
 

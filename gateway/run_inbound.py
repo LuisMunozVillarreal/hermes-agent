@@ -1813,7 +1813,7 @@ class GatewayInboundMixin(
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(
             event, _pending_stt_prepared,
-            transcribe_attachments=getattr(self.config, "stt_transcribe_audio_attachments", False),
+            transcribe_attachments=getattr(self.config, "stt_transcribe_audio_attachments", False),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         )
         if image_paths:
             enriched = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
