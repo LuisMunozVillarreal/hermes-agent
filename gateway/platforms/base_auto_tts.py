@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-
-from agent.i18n import t
-from agent.redact_phone_policy import redact_for_chat_egress
 import os
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from agent.i18n import t
+from agent.redact_phone_policy import redact_for_chat_egress
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 
@@ -87,7 +86,8 @@ class AutoTTSMixin:
                         raise RuntimeError("TTS tool returned success=false")
                     paths = await asyncio.to_thread(_existing_tts_paths, tts_data)
                 else:
-                    raise RuntimeError("TTS provider requirements are unavailable")
+                    logger.warning("[%s] Auto-TTS skipped: provider requirements unavailable", self.name)
+                    error_notice = "Audio could not be fully delivered because TTS failed with the configured provider."
         except Exception as tts_err:
             logger.warning("[%s] Auto-TTS failed (%s)", self.name, type(tts_err).__name__,
                            exc_info=_safe_exc_info(tts_err))
